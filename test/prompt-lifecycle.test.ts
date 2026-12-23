@@ -1,6 +1,7 @@
 import test, { type TestContext } from "node:test";
 
 import {
+  createEventBus,
   CustomEditor,
   type ExtensionAPI,
   type ExtensionContext,
@@ -23,7 +24,10 @@ function fixture(t: TestContext) {
   const mounts: { component: Component; placement?: string }[] = [];
   const active = new Set<Component>();
   const listeners = new Set<(data: string) => { consume?: boolean } | undefined>();
-  const pi = { events: { emit() {} } } as unknown as ExtensionAPI;
+  const blocked: { active: boolean; label?: string }[] = [];
+  const events = createEventBus();
+  events.on("herdr:blocked", (data) => void blocked.push(data as (typeof blocked)[number]));
+  const pi = { events } as unknown as ExtensionAPI;
   const editor = Object.create(CustomEditor.prototype) as CustomEditor;
   editor.focused = true;
   let focus: unknown = editor;
@@ -57,6 +61,7 @@ function fixture(t: TestContext) {
   return {
     pi,
     ctx,
+    blocked,
     mounts,
     active,
     listeners,
@@ -69,11 +74,11 @@ function fixture(t: TestContext) {
       for (const handler of listeners) if (handler(data)?.consume) return true;
       return false;
     },
-    ask: (value: string, signal?: AbortSignal, timeout = 0) =>
+    ask: (value: string, signal?: AbortSignal, timeout = 0, title = "Blocked") =>
       prompts.showPermissionPrompt(
         pi,
         { ...ctx, signal } as unknown as ExtensionContext,
-        "Blocked",
+        title,
         value,
         () => null,
         timeout,
@@ -337,4 +342,50 @@ test("UI failures release the queue without granting permission", { timeout: 200
   await setImmediate();
   f.send("s");
   assert.equal((await b).action, "session");
+});
+
+test(
+  "herdr sees the session as blocked only while a prompt is waiting",
+  { timeout: 2000 },
+  async (t) => {
+    const f = fixture(t);
+    const controller = new AbortController();
+    const answered = f.ask("one", undefined, 0, "Read blocked\nReason: test");
+    const cancelled = f.ask("two", controller.signal, 0, "Write blocked");
+    const timedOut = f.ask("three", undefined, 0.01, "Network blocked");
+    await setImmediate();
+    assert.deepEqual(f.blocked, [{ active: true, label: "Read blocked" }]);
+
+    f.send("s");
+    await answered;
+    await setImmediate();
+    assert.deepEqual(f.blocked.slice(1), [
+      { active: false },
+      { active: true, label: "Write blocked" },
+    ]);
+
+    controller.abort();
+    await cancelled;
+    await timedOut;
+    assert.deepEqual(f.blocked.slice(3), [
+      { active: false },
+      { active: true, label: "Network blocked" },
+      { active: false },
+    ]);
+  },
+);
+
+test("herdr is not left blocked when a prompt fails or never opens", async (t) => {
+  const f = fixture(t);
+  await f.ask("cancelled", AbortSignal.abort());
+  assert.equal(f.blocked.length, 0);
+
+  f.ctx.ui.setWidget = () => {
+    throw new Error("render failed");
+  };
+  await assert.rejects(f.ask("failure"), /render failed/);
+  assert.deepEqual(
+    f.blocked.map((event) => event.active),
+    [true, false],
+  );
 });

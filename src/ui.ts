@@ -248,6 +248,8 @@ async function renderPermissionPrompt(
   const timeoutMs = permissionPromptTimeoutMs(timeoutSeconds);
   const options = permissionOptions(ctx.cwd);
   let cleanup = (): void => {};
+  // herdr's pi integration counts these, so each `active: true` needs exactly one `active: false`.
+  pi.events.emit("herdr:blocked", { active: true, label: title.split(/\r?\n/, 1)[0] });
   try {
     const result = await showPermissionWidget(ctx, (tui, theme, done) => {
       if (signal.aborted) {
@@ -474,6 +476,7 @@ async function renderPermissionPrompt(
     return result ?? { action: "abort", value: originalValue };
   } finally {
     cleanup();
+    pi.events.emit("herdr:blocked", { active: false });
   }
 }
 

@@ -73,6 +73,10 @@ pi install git:github.com/jreeder/pi-sandbox
   OS sandbox, so they would otherwise see the real contents. For the same
   reason `sandbox_request_access` refuses read/write requests for any
   `credentials.files` entry instead of prompting.
+- **Permission prompts show as blocked in [herdr](https://github.com/ogulcancelik/herdr).**
+  While a prompt waits for an answer, the extension emits `herdr:blocked` on
+  `pi.events`, which herdr's pi integration (`herdr integration install pi`)
+  uses to mark the session as blocked.
 - **Fixes not yet in upstream:**
   - Disabling the sandbox removes `NODE_USE_ENV_PROXY` if the extension set
     it. The variable is shared by every session in the process (e.g.
