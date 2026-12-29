@@ -83,11 +83,15 @@ export function decideReadPolicy(
 const pathDepth = (path: string) => path.split("/").filter(Boolean).length;
 
 /**
- * Depth of a matching pattern's fixed part; a glob ranks above its own base
- * directory. A bare name such as `.env` also matches below the cwd: there a
- * deny ranks as deep as the entry it names, so allowing `src` does not expose
- * `src/.env`, while an allow only ranks as a glob over the cwd, so allowing
- * `Library` does not re-open `vendor/Library` when `vendor` is denied.
+ * How deep a matching pattern reaches into the tree. A path pattern ranks by
+ * its own depth. Globs and bare names (`*.pem`, `.env`) can match at many
+ * depths, so they rank by side:
+ *
+ * - A deny ranks as deep as the entry it matched. Allowing `src` does not lift
+ *   a ban on `*.pem` below it; only allowing that entry, or something inside
+ *   it, does.
+ * - An allow ranks just above the pattern's fixed base directory. Allowing
+ *   `Library` does not re-open `vendor/Library` when `vendor` is denied.
  */
 function patternSpecificity(
   path: string,
@@ -95,26 +99,41 @@ function patternSpecificity(
   kind: "allow" | "deny",
   baseCwd: string,
 ): number {
-  if (pattern.includes("*")) {
-    const segments = resolveGlobPattern(pattern, baseCwd).at(-1)!.split("/");
-    const base = segments.slice(
-      0,
-      segments.findIndex((segment) => segment.includes("*")),
-    );
-    return 2 * pathDepth(base.join("/")) + 1;
+  const isGlob = pattern.includes("*");
+  if (!isGlob) {
+    const anchored = canonicalizePath(pattern, baseCwd);
+    if (isWithin(path, anchored)) return 2 * pathDepth(anchored);
   }
-  const anchored = canonicalizePath(pattern, baseCwd);
-  if (isWithin(path, anchored)) return 2 * pathDepth(anchored);
+  if (kind === "deny") return 2 * matchedDepth(path, pattern, baseCwd);
+  if (!isGlob) return 2 * pathDepth(canonicalizePath(baseCwd)) + 1;
+  const segments = resolveGlobPattern(pattern, baseCwd).at(-1)!.split("/");
+  const base = segments.slice(
+    0,
+    segments.findIndex((segment) => segment.includes("*")),
+  );
+  return 2 * pathDepth(base.join("/")) + 1;
+}
 
-  const cwd = canonicalizePath(baseCwd);
-  if (kind === "allow") return 2 * pathDepth(cwd) + 1;
-  const segments = relative(cwd, path).split("/");
-  const matcher = ignore().add(pattern);
-  const matched = segments.findIndex((_, index) => {
-    const isLast = index === segments.length - 1;
-    return matcher.ignores(segments.slice(0, index + 1).join("/") + (isLast ? "" : "/"));
-  });
-  return 2 * (pathDepth(cwd) + matched + 1);
+/** Depth of the shallowest ancestor of `path` (or `path` itself) that `pattern` matches. */
+function matchedDepth(path: string, pattern: string, baseCwd: string): number {
+  const segments = path.split("/").filter(Boolean);
+  let matches: (ancestor: string) => boolean;
+  if (isAnchoredPattern(pattern)) {
+    const globs = resolveGlobPattern(pattern, baseCwd).map(globToRegExp);
+    matches = (ancestor) => globs.some((glob) => glob.test(ancestor));
+  } else {
+    const cwd = canonicalizePath(baseCwd);
+    const matcher = ignore().add(pattern);
+    // The trailing slash marks a directory, for patterns such as `build/`.
+    matches = (ancestor) =>
+      ancestor !== cwd &&
+      isWithin(ancestor, cwd) &&
+      matcher.ignores(relative(cwd, ancestor) + (ancestor === path ? "" : "/"));
+  }
+  for (let depth = 1; depth < segments.length; depth++) {
+    if (matches(`/${segments.slice(0, depth).join("/")}`)) return depth;
+  }
+  return segments.length;
 }
 
 export async function resolveWritePermission({

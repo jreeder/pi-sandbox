@@ -52,8 +52,9 @@ pi install git:github.com/jreeder/pi-sandbox
   `.env`, `*.pem`, `Library`) is matched relative to the session working
   directory the way it would be in a `.gitignore` file, so it matches at any
   depth. `.env` matches `./sub/.env`, not just `./.env` (upstream does this only
-  for globs such as `*.pem`). Allowing `sub` does not override a `.env` entry in
-  `denyRead`; allowing `sub/.env` does. Entries with a `.` or `..` segment
+  for globs such as `*.pem`). Allowing a parent directory does not lift a `denyRead`
+  entry such as `.env` or `*.pem`: with `src` in `allowRead`, `src/a.pem` stays
+  blocked until `src/a.pem` itself is allowed. Upstream lets the allowed parent win over a glob. Entries with a `.` or `..` segment
   (`./*.pem`, `../shared/*`) name one place and are resolved against the working
   directory instead. Non-glob relative
   entries also still match as a directory prefix under the working directory,
@@ -432,6 +433,8 @@ this setting alone does not make the SSH agent usable.
 >
 > - **Read:** Every read is prompted unless the path is in `allowRead` or `allowWrite`.
 >   When both lists match, the more specific entry wins, and `allowRead` wins a tie.
+>   A denied glob or bare name counts as being as specific as the file it matches,
+>   so allowing a parent directory does not lift it.
 >   A broad `denyRead` such as `/Users` marks a region as denied by default: reads
 >   there are prompted, and granting one adds the path to `allowRead`. A `denyRead`
 >   entry inside an allowed area, such as `.env` or `*.pem` under `.`, is a hard

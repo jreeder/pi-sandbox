@@ -456,3 +456,21 @@ test("decideBashCandidate enforces denyRead carve-outs and allows standard strea
     assert.equal(decide(device), "allow", device);
   }
 });
+
+test("read policy: a denied glob holds under an allowed parent", () => {
+  const cwd = canonicalizePath(mkdtempSync(join(tmpdir(), "pi-sandbox-read-globs-")));
+  const decide = (path: string, allowRead: string[], denyRead: string[]) =>
+    decideReadPolicy(join(cwd, path), allowRead, denyRead, cwd);
+  for (const pattern of ["*.pem", "**/*.pem", "./**/*.pem", join(cwd, "**", "*.pem")]) {
+    assert.equal(decide("src/deep/a.pem", [".", "src"], [pattern]), "deny", pattern);
+    assert.equal(decide("src/deep/a.pem", ["src/deep"], [pattern]), "deny", pattern);
+    assert.equal(decide("src/deep/a.pem", ["src/**"], [pattern]), "deny", pattern);
+    assert.equal(decide("src/deep/a.pem", ["src/deep/a.pem"], [pattern]), "allow", pattern);
+    assert.equal(decide("src/deep/a.ts", ["src"], [pattern]), "allow", pattern);
+  }
+  // A denied tree can still be re-opened from a directory inside it.
+  for (const pattern of ["private/**", join(cwd, "private", "**")]) {
+    assert.equal(decide("private/x", ["."], [pattern]), "deny", pattern);
+    assert.equal(decide("private/pub/x/y", [".", "private/pub"], [pattern]), "allow", pattern);
+  }
+});
