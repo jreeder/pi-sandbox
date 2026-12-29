@@ -253,3 +253,43 @@ test(
     assert.equal(await current.toolCall("bash", { command: "ls ~ && cat ~/notes.txt" }), undefined);
   },
 );
+
+test(
+  "network.disabled leaves the bash path pre-check on",
+  { skip: noSandbox, timeout: 15_000 },
+  async (t) => {
+    const { root } = setup(t, {
+      network: { disabled: true },
+      filesystem: { allowRead: ["."], allowWrite: ["."], denyRead: [".env"], denyWrite: [] },
+    });
+    const current = session(root);
+    t.after(() => current.shutdown());
+    await current.start();
+    const bash = (command: string) => current.toolCall("bash", { command });
+    assert.match((await bash("cat /etc/passwd")).reason, /not in allowRead/);
+    assert.match((await bash("cat sub/.env")).reason, /matches denyRead/);
+    assert.equal(await bash("curl https://unlisted.example && cat notes.txt"), undefined);
+  },
+);
+
+test(
+  "credential files and / are refused however the path is spelled",
+  { skip: noSandbox, timeout: 15_000 },
+  async (t) => {
+    const { root, agentDir } = setup(t, {
+      filesystem: { allowRead: ["."], allowWrite: ["."] },
+    });
+    const current = session(root);
+    t.after(() => current.shutdown());
+    await current.start();
+    const auth = join(agentDir, "auth.json");
+    for (const tool of ["read", "write", "edit"]) {
+      for (const path of [`file://${auth}`, `@${auth}`]) {
+        assert.match((await current.toolCall(tool, { path })).reason, /protected credential file/);
+      }
+      for (const path of ["file:///", "@/"]) {
+        assert.match((await current.toolCall(tool, { path })).reason, /filesystem root/);
+      }
+    }
+  },
+);

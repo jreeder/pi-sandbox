@@ -10,6 +10,7 @@ import {
   canonicalizePath,
   credentialFilePaths,
   decideBashCandidate,
+  decideReadPolicy,
   decideWritePolicy,
   domainIsAllowed,
   expandCommandToken,
@@ -65,6 +66,9 @@ test("matches exact, wildcard, and all-domain policies", () => {
   assert.equal(domainIsAllowed("github.com", ["github.com"]), true);
   assert.equal(domainIsAllowed("api.github.com", ["*.github.com"]), true);
   assert.equal(domainIsAllowed("notgithub.com", ["*.github.com"]), false);
+  assert.equal(domainIsAllowed("somea.example.org", ["someA.example.org"]), true);
+  assert.equal(domainIsAllowed("API.GitHub.com", ["*.github.com"]), true);
+  assert.equal(domainIsAllowed("github.com", ["*.GitHub.com"]), true);
   assert.equal(allowsAllDomains(["*"]), true);
 });
 
@@ -76,13 +80,10 @@ test("decides write policy from deny and allow lists", () => {
 });
 
 test("resolves write permission without prompting for denied or allowed paths", async () => {
-  const calls: string[] = [];
+  let prompts = 0;
   const prompt = async () => {
-    calls.push("prompt");
+    prompts++;
     return { action: "session" as const, value: "/tmp" };
-  };
-  const apply = async () => {
-    calls.push("apply");
   };
 
   assert.deepEqual(
@@ -92,7 +93,6 @@ test("resolves write permission without prompting for denied or allowed paths", 
       denyWrite: ["/tmp/file"],
       baseCwd: "/tmp",
       prompt,
-      saveWritePermission: apply,
     }),
     { action: "deny" },
   );
@@ -103,44 +103,23 @@ test("resolves write permission without prompting for denied or allowed paths", 
       denyWrite: [],
       baseCwd: "/tmp",
       prompt,
-      saveWritePermission: apply,
     }),
     { action: "allow" },
   );
-  assert.deepEqual(calls, []);
+  assert.equal(prompts, 0);
 });
 
 test("resolves write permission prompt choices", async () => {
-  const applied: string[] = [];
-  assert.deepEqual(
-    await resolveWritePermission({
+  const resolve = (action: "abort" | "allowed" | "session") =>
+    resolveWritePermission({
       path: "/tmp/file",
       allowWrite: [],
       denyWrite: [],
-      baseCwd: "/tmp",
-      prompt: async () => ({ action: "abort", value: "/tmp/file" }),
-      saveWritePermission: async (choice, value) => {
-        applied.push(`${choice}:${value}`);
-      },
-    }),
-    { action: "abort", value: "/tmp/file" },
-  );
-  assert.deepEqual(applied.length, 0);
-
-  assert.deepEqual(
-    await resolveWritePermission({
-      path: "/tmp/file",
-      allowWrite: [],
-      denyWrite: [],
-      baseCwd: "/tmp",
-      prompt: async () => ({ action: "session", value: "/tmp" }),
-      saveWritePermission: async (choice, value) => {
-        applied.push(`${choice}:${value}`);
-      },
-    }),
-    { action: "granted", value: "/tmp" },
-  );
-  assert.deepEqual(applied, ["session:/tmp"]);
+      prompt: async () => ({ action, value: "/tmp" }),
+    });
+  assert.deepEqual(await resolve("abort"), { action: "abort", value: "/tmp" });
+  assert.deepEqual(await resolve("allowed"), { action: "allow" });
+  assert.deepEqual(await resolve("session"), { action: "granted", value: "/tmp" });
 });
 
 test("path patterns support directory prefixes and globs", () => {
@@ -203,6 +182,38 @@ test("expandEnvVars expands ${VAR} references and a leading ~", () => {
   }
 });
 
+test("glob patterns match like the sandbox runtime", () => {
+  const root = canonicalizePath(mkdtempSync(join(tmpdir(), "pi-sandbox-glob-")));
+  const matches = (path: string, pattern: string) =>
+    matchesPattern(join(root, path), [pattern], root);
+
+  // No "/": any depth below the cwd.
+  assert.equal(matches("top.pem", "*.pem"), true);
+  assert.equal(matches("deep/nested/prod.pem", "*.pem"), true);
+  assert.equal(matches(".env.local", ".env.*"), true);
+  assert.equal(matches("config/.env.production", ".env.*"), true);
+  assert.equal(matches("top.pem.txt", "*.pem"), false);
+
+  // With "/": anchored at the cwd, and `*` does not cross directories.
+  assert.equal(matches("secrets/a.json", "secrets/*.json"), true);
+  assert.equal(matches("secrets/nested/a.json", "secrets/*.json"), false);
+  assert.equal(matches("other/secrets/a.json", "secrets/*.json"), false);
+  assert.equal(matches("secrets/nested/a.json", "secrets/**/*.json"), true);
+  assert.equal(matches("secrets/nested/a.json", "secrets/**"), true);
+});
+
+test("glob patterns match when the cwd is reached through a symlink", () => {
+  const real = canonicalizePath(mkdtempSync(join(tmpdir(), "pi-sandbox-glob-real-")));
+  const link = join(canonicalizePath(mkdtempSync(join(tmpdir(), "pi-sandbox-glob-link-"))), "p");
+  symlinkSync(real, link);
+  mkdirSync(join(real, "deep"));
+
+  for (const path of [join(link, "top.pem"), join(link, "deep", "prod.pem")]) {
+    assert.equal(matchesPattern(path, ["*.pem"], link), true, path);
+    assert.equal(matchesPattern(path, [join(link, "**/*.pem")], link), true, path);
+  }
+});
+
 test("relative paths resolve against baseCwd, not process.cwd()", () => {
   const root = mkdtempSync(join(tmpdir(), "pi-sandbox-basecwd-"));
   const project = canonicalizePath(root);
@@ -251,8 +262,8 @@ test("decideBashCandidate hard-blocks deny rules and prompts for reads outside t
   assert.equal(read(join(homedir(), ".orbstack/config")), "prompt");
   assert.equal(read("/etc/passwd"), "prompt");
   // denyWrite and credentials win over everything, at any confidence.
-  assert.equal(read(join(cwd, "cert.pem"), "low"), "deny");
-  assert.equal(read(join(homedir(), ".ssh/id_rsa")), "deny");
+  assert.equal(read(join(cwd, "cert.pem"), "low"), "deny-write");
+  assert.equal(read(join(homedir(), ".ssh/id_rsa")), "deny-write");
   assert.equal(read(join(cwd, "auth.json"), "low"), "credential");
   // Device files are always fine.
   assert.equal(read("/dev/null"), "allow");
@@ -263,7 +274,7 @@ test("decideBashCandidate hard-blocks deny rules and prompts for reads outside t
   );
   assert.equal(
     decideBashCandidate({ path: join(cwd, "k.pem"), access: "write", confidence: "high" }, base),
-    "deny",
+    "deny-write",
   );
 });
 
@@ -350,5 +361,116 @@ test("expandCommandToken expands $VAR and ${VAR}, returning null for unset varia
   } finally {
     if (original === undefined) delete process.env.PI_SANDBOX_TEST_VAR;
     else process.env.PI_SANDBOX_TEST_VAR = original;
+  }
+});
+
+test("read policy: the most specific matching rule wins, allowRead wins a tie", () => {
+  const root = canonicalizePath(mkdtempSync(join(tmpdir(), "pi-sandbox-read-policy-")));
+  const project = join(root, "project");
+  mkdirSync(project);
+  const decide = (path: string, allowRead: string[], denyRead: string[]) =>
+    decideReadPolicy(join(project, path), allowRead, denyRead, project);
+
+  // Denies carved out of an allowed area are hard denies.
+  assert.equal(decide(".env", ["."], [".env"]), "deny");
+  assert.equal(decide("secret-dir/x.txt", ["."], ["secret-dir"]), "deny");
+  assert.equal(decide("nested/a.pem", ["."], ["*.pem"]), "deny");
+  assert.equal(decide(".env.local", ["."], [".env.*"]), "deny");
+  assert.equal(decide("normal.txt", ["."], [".env", "*.pem", "secret-dir"]), "allow");
+
+  // A broad deny is re-opened by a narrower allow.
+  assert.equal(decide("src/a.ts", ["."], [root]), "allow");
+  // A narrower allow inside a deny re-opens it again.
+  assert.equal(
+    decide("secret-dir/public/a.txt", [".", "secret-dir/public"], ["secret-dir"]),
+    "allow",
+  );
+  assert.equal(decide("secret-dir/x.txt", [".", "secret-dir/public"], ["secret-dir"]), "deny");
+  // An allow equal to the deny wins the tie (explicit grants still work).
+  assert.equal(decide(".env", [".", ".env"], [".env"]), "allow");
+  assert.equal(decide("a.pem", [".", "*.pem"], ["*.pem"]), "allow");
+
+  // Outside every allow list: prompted, whether or not a broad deny matches.
+  assert.equal(decideReadPolicy(join(root, "other.txt"), [project], [root], project), "prompt");
+  assert.equal(decideReadPolicy(join(root, "other.txt"), [project], [], project), "prompt");
+});
+
+test("canonicalizePath follows dangling symlinks and survives loops", () => {
+  const root = canonicalizePath(mkdtempSync(join(tmpdir(), "pi-sandbox-dangling-")));
+  const outside = canonicalizePath(mkdtempSync(join(tmpdir(), "pi-sandbox-dangling-out-")));
+  symlinkSync(join(outside, "a"), join(root, "one"));
+  symlinkSync(join(root, "two"), join(outside, "a")); // one -> a -> two (missing)
+  assert.equal(canonicalizePath("one", root), join(root, "two"));
+  assert.equal(canonicalizePath("one/x/y", root), join(root, "two", "x", "y"));
+  symlinkSync(join(root, "loop-b"), join(root, "loop-a"));
+  symlinkSync(join(root, "loop-a"), join(root, "loop-b"));
+  assert.ok(canonicalizePath("loop-a", root).startsWith(root));
+});
+
+test("read policy: a bare name is denied at any depth unless that path is allowed", () => {
+  const cwd = canonicalizePath(mkdtempSync(join(tmpdir(), "pi-sandbox-read-nested-")));
+  const decide = (path: string, allowRead: string[], denyRead: string[]) =>
+    decideReadPolicy(join(cwd, path), allowRead, denyRead, cwd);
+  assert.equal(decide("src/.env", ["."], [".env"]), "deny");
+  assert.equal(decide("src/.env", [".", "src"], [".env"]), "deny");
+  assert.equal(decide("a/secrets/x.txt", [".", "a"], ["secrets"]), "deny");
+  assert.equal(decide("src/.env", [".", join(cwd, "src", ".env")], [".env"]), "allow");
+  assert.equal(decide("src/.env", [".", ".env"], [".env"]), "allow");
+  // An allowed bare name does not re-open a denied directory.
+  assert.equal(decide("vendor/Library/x", [".", "Library"], ["vendor"]), "deny");
+  // gitignore negations apply across the list.
+  assert.equal(decide("a.pem", ["."], ["*.pem", "!public.pem"]), "deny");
+  assert.equal(decide("public.pem", ["."], ["*.pem", "!public.pem"]), "allow");
+  assert.equal(decide("secret.txt", ["*.txt", "!secret.txt"], []), "prompt");
+});
+
+test("relative globs with a . or .. segment resolve against the cwd", () => {
+  const root = canonicalizePath(mkdtempSync(join(tmpdir(), "pi-sandbox-dotglob-")));
+  const cwd = join(root, "project");
+  mkdirSync(cwd);
+  assert.equal(matchesPattern(join(cwd, "a.pem"), ["./*.pem"], cwd), true);
+  assert.equal(matchesPattern(join(cwd, "sub", "a.pem"), ["./*.pem"], cwd), false);
+  assert.equal(matchesPattern(join(root, "shared", "a"), ["../shared/*"], cwd), true);
+  assert.equal(matchesPattern(join(cwd, "..secret.pem"), ["*.pem"], cwd), true);
+});
+
+test("decideBashCandidate enforces denyRead carve-outs and allows standard streams", () => {
+  const cwd = canonicalizePath(mkdtempSync(join(tmpdir(), "pi-sandbox-bashdeny-")));
+  const decide = (path: string, access: "read" | "write" = "read") =>
+    decideBashCandidate(
+      { path, access, confidence: "high" },
+      {
+        mode: "tools",
+        readPaths: [cwd],
+        denyRead: [".env", "/etc"],
+        denyWrite: [],
+        credentialDeny: [],
+        cwd,
+      },
+    );
+  assert.equal(decide("sub/.env"), "deny-read");
+  assert.equal(decide("sub/.env", "write"), "allow");
+  assert.equal(decide("main.ts"), "allow");
+  assert.equal(decide("/etc/passwd"), "prompt");
+  for (const device of ["/dev/stdin", "/dev/stdout", "/dev/stderr", "/dev/fd/1"]) {
+    assert.equal(decide(device), "allow", device);
+  }
+});
+
+test("read policy: a denied glob holds under an allowed parent", () => {
+  const cwd = canonicalizePath(mkdtempSync(join(tmpdir(), "pi-sandbox-read-globs-")));
+  const decide = (path: string, allowRead: string[], denyRead: string[]) =>
+    decideReadPolicy(join(cwd, path), allowRead, denyRead, cwd);
+  for (const pattern of ["*.pem", "**/*.pem", "./**/*.pem", join(cwd, "**", "*.pem")]) {
+    assert.equal(decide("src/deep/a.pem", [".", "src"], [pattern]), "deny", pattern);
+    assert.equal(decide("src/deep/a.pem", ["src/deep"], [pattern]), "deny", pattern);
+    assert.equal(decide("src/deep/a.pem", ["src/**"], [pattern]), "deny", pattern);
+    assert.equal(decide("src/deep/a.pem", ["src/deep/a.pem"], [pattern]), "allow", pattern);
+    assert.equal(decide("src/deep/a.ts", ["src"], [pattern]), "allow", pattern);
+  }
+  // A denied tree can still be re-opened from a directory inside it.
+  for (const pattern of ["private/**", join(cwd, "private", "**")]) {
+    assert.equal(decide("private/x", ["."], [pattern]), "deny", pattern);
+    assert.equal(decide("private/pub/x/y", [".", "private/pub"], [pattern]), "allow", pattern);
   }
 });
