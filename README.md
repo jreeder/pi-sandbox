@@ -15,7 +15,7 @@ automatically granting permissions or retrying the command.
 ## About this fork
 
 This is a fork of [carderne/pi-sandbox](https://github.com/carderne/pi-sandbox)
-that tracks upstream releases (currently synced to upstream 0.8.2) and adds
+that tracks upstream releases (currently synced to upstream 0.9.2) and adds
 stricter filesystem policy checks on top. The OS-level sandbox and runtime
 configuration are unchanged from upstream; the differences are all in the
 extension's own policy layer.
@@ -34,8 +34,8 @@ pi install git:github.com/jreeder/pi-sandbox
   deny-lists reads: anything outside `denyRead` is silently readable from bash.
   This fork parses each bash command, works out which paths it will read or
   write, and checks them before the command runs: reads outside
-  `allowRead`/`allowWrite` prompt, and `denyWrite` and credential files
-  hard-block. It knows the file arguments of common CLI tools, redirections,
+  `allowRead`/`allowWrite` prompt, and `denyWrite`, credential files and
+  `denyRead` entries inside an allowed area hard-block. It knows the file arguments of common CLI tools, redirections,
   and file IO calls in inline Python, Ruby and JavaScript (heredocs, `-c`,
   `-e`), and treats code written to a file through a heredoc as data, so
   operators, comments and regex literals in code don't look like paths.
@@ -51,13 +51,13 @@ pi install git:github.com/jreeder/pi-sandbox
   `allowWrite` and `denyWrite`, an entry without a leading `/` or `~` (e.g.
   `.env`, `*.pem`, `Library`) is matched relative to the session working
   directory the way it would be in a `.gitignore` file, so it matches at any
-  depth. `.env` matches `./sub/.env`, not just `./.env`. Non-glob relative
+  depth. `.env` matches `./sub/.env`, not just `./.env` (upstream does this only
+  for globs such as `*.pem`). Allowing `sub` does not override a `.env` entry in
+  `denyRead`; allowing `sub/.env` does. Entries with a `.` or `..` segment
+  (`./*.pem`, `../shared/*`) name one place and are resolved against the working
+  directory instead. Non-glob relative
   entries also still match as a directory prefix under the working directory,
   so `.` keeps meaning "the whole working directory".
-- **`*` in absolute patterns stays within one path segment.** `/tmp/*` matches
-  `/tmp/a` but not `/tmp/a/b`; use `**` to cross segments (`/tmp/**`), and
-  `**/` matches zero or more directories (`/tmp/**/*.pem` matches `/tmp/c.pem`).
-  Upstream's `*` matches across `/`.
 - **Environment variables in config patterns.** Filesystem patterns may use
   `${VAR}` (e.g. `"${HOME}/secrets"`), expanded when the config is loaded and
   applied to both the tool checks and the OS sandbox. Unset variables are left
@@ -76,7 +76,8 @@ pi install git:github.com/jreeder/pi-sandbox
 - **Permission prompts show as blocked in [herdr](https://github.com/ogulcancelik/herdr).**
   While a prompt waits for an answer, the extension emits `herdr:blocked` on
   `pi.events`, which herdr's pi integration (`herdr integration install pi`)
-  uses to mark the session as blocked.
+  uses to mark the session as blocked. That integration does not listen to the
+  blocked status Pi itself reports, so a prompt is counted once.
 - **Fixes not yet in upstream:**
   - Disabling the sandbox removes `NODE_USE_ENV_PROXY` if the extension set
     it. The variable is shared by every session in the process (e.g.
@@ -178,8 +179,9 @@ Note below that the order of precedence for filesystem read and write are opposi
   "filesystem": {
     // For READS:
     // - ANY read is prompted unless the path is in allowRead or allowWrite
-    // - Granting a prompt adds to allowRead, which overrides denyRead
-    // - denyRead is not a hard-block; it just marks regions as denied by default
+    // - Granting a prompt adds to allowRead, which overrides a broader denyRead
+    // - The most specific rule wins: a denyRead entry inside an allowed area
+    //   (e.g. ".env" under ".") is a hard block; a broad one (e.g. "/Users") is not
     "denyRead": ["/Users", "/home"],
     "allowRead": [".", "~/.config", "~/.local", "Library"],
 
@@ -199,7 +201,7 @@ Note below that the order of precedence for filesystem read and write are opposi
 |-------|-----------|
 | `strict` | Every read outside `allowRead`/`allowWrite` prompts, including low-confidence words that don't exist; a low-confidence `/` blocks |
 | `tools` (default) | High-confidence reads prompt; low-confidence words prompt only if they exist on disk; a low-confidence `/` is ignored |
-| `off` | No pre-check, including the bash `denyWrite` and credential-file checks; the OS sandbox alone enforces the policy (credential `deny` files stay unreadable and `denyWrite` paths unwritable at the OS level, except glob entries on Linux) |
+| `off` | No pre-check, including the bash `denyRead`, `denyWrite` and credential-file checks; the OS sandbox alone enforces the policy (credential `deny` files stay unreadable and `denyWrite` paths unwritable at the OS level, except glob entries on Linux) |
 
 Filesystem patterns may reference environment variables with `${VAR}` syntax
 (e.g. `"${HOME}/secrets"`) and a leading `~` is expanded to the home
@@ -236,17 +238,23 @@ checked against the same filesystem policy. The OS-level sandbox cannot cover
 these tools because they run directly in the Node.js process rather than in a
 subprocess.
 
-When a block is triggered, a permission widget appears above the input editor with
-four options. Concurrent requests are queued per extension instance. The widget
-accepts input while the main Pi editor (including `CustomEditor` subclasses) has
-focus; other dialogs keep their own keyboard input, and permission selection
-resumes when they close. Operation cancellation, sandbox disable, and session
-shutdown abort pending requests without granting access. The input draft is left
-untouched.
+**Other tools are not covered.** Pi's optional `grep`, `find`, and `ls` tools,
+tools registered by other extensions, and MCP tools also run in the Node.js
+process, but they are not intercepted: the filesystem policy and
+`allowedDomains` do not apply to them, and neither do processes they start
+themselves rather than through `bash`. Only enable tools you would trust with
+pi's own access.
 
-Focus inspection uses Pi's `getFocusedComponent()` when available and the
-`focusedComponent` instance field on Pi 0.80. If neither is available, the request
-fails rather than intercepting input without knowing which dialog owns it.
+When a block is triggered, a permission prompt with four options temporarily
+replaces the input editor, like other Pi dialogs; the input draft is restored
+afterwards. Concurrent requests are queued per extension instance. Operation
+cancellation, sandbox disable, and session shutdown abort pending requests
+without granting access.
+
+While a prompt waits, Pi reports it as a blocked permission request: terminals
+that support [program status (OSC 7501)](https://www.superlogical.com/rex/docs/build/program-status),
+such as Rex, show the session as blocked, and status extensions receive Pi's
+`ui_prompt_start` / `ui_prompt_end` events.
 
 Permission prompts automatically select **Abort (keep blocked)** after 10 minutes
 by default. Set
@@ -274,6 +282,7 @@ consistently.
 | Domain not in `allowedDomains` | Prompted (bash and `!cmd`, unless `sandboxUserShell` is disabled) |
 | Path not in `allowRead` or `allowWrite` | Prompted (read tool); granting adds to `allowRead` |
 | Path not in `allowWrite` | Prompted (write/edit tools) |
+| Path in `denyRead` inside an allowed area | Hard-blocked (bash and read/edit tools), no prompt |
 | Path in `denyWrite` | Hard-blocked, no prompt |
 | Path in `credentials.files` (includes Pi's `auth.json` and `mcp-oauth/`) | Hard-blocked for read/write/edit and the bash pre-check, no prompt; `deny` entries are also unreadable from bash at the OS level |
 | Path read by a bash command, not in `allowRead` or `allowWrite` | Prompted before the command runs (subject to `bashPathCheck`); granting adds to `allowRead` |
@@ -296,7 +305,8 @@ files to check.
 Filesystem entries without a leading `/` or `~` (e.g. `.env`, `*.pem`) are
 matched using gitignore semantics relative to the working directory, the same
 way they'd behave in a `.gitignore` file. Entries starting with `/` or `~` are
-matched as absolute path prefixes or globs.
+matched as absolute path prefixes or globs. In globs `*` stays within one path
+segment and `**` crosses segments: `/tmp/*` matches `/tmp/a` but not `/tmp/a/b`.
 
 ### Bash pre-check
 
@@ -351,10 +361,11 @@ Each path is then decided in order:
 
 1. Standard devices (`/dev/null`, `/dev/stdout`, `/dev/fd/N`, ...) are allowed.
 2. A `credentials.files` entry with `mode: "deny"`, or a `denyWrite` match,
-   hard-blocks the command (whether the path is read or written).
+   hard-blocks the command (whether the path is read or written). So does
+   reading a path that `denyRead` carves out of an allowed area.
 3. Other writes are left to the OS sandbox, which enforces `allowWrite` as an
    allow-list. Bash never prompts for write access.
-4. Reads inside `allowRead`/`allowWrite` are allowed.
+4. Other reads inside `allowRead`/`allowWrite` are allowed.
 5. `/` is hard-blocked when the reference is high confidence (or in `strict`
    mode) and ignored otherwise, so `a / b` in a command doesn't trigger it.
 6. Remaining high-confidence reads prompt. Low-confidence reads prompt in
@@ -420,8 +431,11 @@ this setting alone does not make the SSH agent usable.
 > **⚠️ Read and write have different precedence rules:**
 >
 > - **Read:** Every read is prompted unless the path is in `allowRead` or `allowWrite`.
->   `denyRead` is not a hard-block — it marks regions as denied by default, but
->   granting a prompt adds the path to `allowRead`, overriding `denyRead`.
+>   When both lists match, the more specific entry wins, and `allowRead` wins a tie.
+>   A broad `denyRead` such as `/Users` marks a region as denied by default: reads
+>   there are prompted, and granting one adds the path to `allowRead`. A `denyRead`
+>   entry inside an allowed area, such as `.env` or `*.pem` under `.`, is a hard
+>   block for bash and the read and edit tools, with no prompt.
 > - **Write:** `denyWrite` takes precedence over `allowWrite` and is never
 >   prompted. A path in `denyWrite` is always blocked, even if it matches
 >   `allowWrite`.

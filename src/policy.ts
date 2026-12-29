@@ -1,6 +1,7 @@
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
+import { basename, dirname, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import ignore from "ignore";
 
@@ -50,31 +51,95 @@ export function expandCommandToken(token: string): string | null {
   return unresolved ? null : expanded;
 }
 
+/**
+ * Read access follows the same precedence as the OS sandbox: the most specific
+ * matching rule wins, and allowRead wins a tie. A denyRead entry inside an
+ * allowed area (`.env` under `.`) is a hard deny; a broad one (`/Users`) only
+ * means "not allowed", so paths outside every allow list are still prompted.
+ */
+export function decideReadPolicy(
+  path: string,
+  allowRead: string[],
+  denyRead: string[],
+  baseCwd: string = process.cwd(),
+): "allow" | "deny" | "prompt" {
+  const canonical = canonicalizePath(path, baseCwd);
+  const specificity = (patterns: string[], kind: "allow" | "deny") => {
+    // Match the whole list first, so gitignore negations (`!keep.pem`) apply.
+    if (!matchesPattern(canonical, patterns, baseCwd)) return -1;
+    return Math.max(
+      ...patterns
+        .filter((pattern) => matchesPattern(canonical, [pattern], baseCwd))
+        .map((pattern) => patternSpecificity(canonical, pattern, kind, baseCwd)),
+    );
+  };
+  const allow = specificity(allowRead, "allow");
+  if (allow < 0) return "prompt";
+  // A pattern in both lists is a tie, which allowRead wins.
+  const denies = denyRead.filter((pattern) => !allowRead.includes(pattern));
+  return specificity(denies, "deny") > allow ? "deny" : "allow";
+}
+
+const pathDepth = (path: string) => path.split("/").filter(Boolean).length;
+
+/**
+ * Depth of a matching pattern's fixed part; a glob ranks above its own base
+ * directory. A bare name such as `.env` also matches below the cwd: there a
+ * deny ranks as deep as the entry it names, so allowing `src` does not expose
+ * `src/.env`, while an allow only ranks as a glob over the cwd, so allowing
+ * `Library` does not re-open `vendor/Library` when `vendor` is denied.
+ */
+function patternSpecificity(
+  path: string,
+  pattern: string,
+  kind: "allow" | "deny",
+  baseCwd: string,
+): number {
+  if (pattern.includes("*")) {
+    const segments = resolveGlobPattern(pattern, baseCwd).at(-1)!.split("/");
+    const base = segments.slice(
+      0,
+      segments.findIndex((segment) => segment.includes("*")),
+    );
+    return 2 * pathDepth(base.join("/")) + 1;
+  }
+  const anchored = canonicalizePath(pattern, baseCwd);
+  if (isWithin(path, anchored)) return 2 * pathDepth(anchored);
+
+  const cwd = canonicalizePath(baseCwd);
+  if (kind === "allow") return 2 * pathDepth(cwd) + 1;
+  const segments = relative(cwd, path).split("/");
+  const matcher = ignore().add(pattern);
+  const matched = segments.findIndex((_, index) => {
+    const isLast = index === segments.length - 1;
+    return matcher.ignores(segments.slice(0, index + 1).join("/") + (isLast ? "" : "/"));
+  });
+  return 2 * (pathDepth(cwd) + matched + 1);
+}
+
 export async function resolveWritePermission({
   path,
   allowWrite,
   denyWrite,
   baseCwd,
   prompt,
-  saveWritePermission,
 }: {
   path: string;
   allowWrite: string[];
   denyWrite: string[];
   baseCwd?: string;
+  /** Shows the prompt and saves any grant; "allowed" means an earlier grant covers the path. */
   prompt: (path: string) => Promise<{
-    action: "abort" | "session" | "project" | "global";
+    action: "abort" | "allowed" | "session" | "project" | "global";
     value: string;
   }>;
-  saveWritePermission: (choice: "session" | "project" | "global", value: string) => Promise<void>;
 }) {
   const policy = decideWritePolicy(path, allowWrite, denyWrite, baseCwd);
   if (policy !== "prompt") return { action: policy };
 
   const choice = await prompt(path);
   if (choice.action === "abort") return { action: "abort", value: choice.value };
-
-  await saveWritePermission(choice.action, choice.value);
+  if (choice.action === "allowed") return { action: "allow" };
   return { action: "granted", value: choice.value };
 }
 
@@ -100,11 +165,13 @@ export function extractDomainsFromCommand(command: string): string[] {
 
 export function domainMatchesPattern(domain: string, pattern: string): boolean {
   if (pattern === "*") return true;
-  if (pattern.startsWith("*.")) {
-    const base = pattern.slice(2);
-    return domain === base || domain.endsWith("." + base);
+  const host = domain.toLowerCase();
+  const rule = pattern.toLowerCase();
+  if (rule.startsWith("*.")) {
+    const base = rule.slice(2);
+    return host === base || host.endsWith("." + base);
   }
-  return domain === pattern;
+  return host === rule;
 }
 
 export function allowsAllDomains(allowedDomains: string[] | undefined): boolean {
@@ -134,32 +201,160 @@ export function expandPatternList(patterns: string[]): string[] {
 }
 
 export function canonicalizePath(filePath: string, baseCwd: string = process.cwd()): string {
-  const absolutePath = expandPath(filePath, baseCwd);
+  return canonicalizeAbsolute(expandPath(filePath, baseCwd));
+}
+
+function lexists(path: string): boolean {
   try {
-    return realpathSync.native(absolutePath);
+    lstatSync(path);
+    return true;
   } catch {
-    const tail: string[] = [];
-    let probe = absolutePath;
-    while (!existsSync(probe)) {
-      const parent = dirname(probe);
-      if (parent === probe) return absolutePath;
-      tail.unshift(basename(probe));
-      probe = parent;
-    }
-    try {
-      return resolve(realpathSync.native(probe), ...tail);
-    } catch {
-      return absolutePath;
-    }
+    return false;
   }
 }
 
+// Above the macOS (32) and Linux (40) symlink limits, so a real chain resolves
+// fully; anything longer fails with ELOOP when opened anyway.
+const MAX_SYMLINK_HOPS = 64;
+
 /**
- * Matches a file path against a list of patterns. Absolute patterns (and
- * globs) are matched directly against the canonicalized path. Relative
+ * Resolve symlinks in an absolute path, including links whose target does not
+ * exist yet (writing through one creates the target, wherever it is) and
+ * missing trailing components below the deepest existing ancestor.
+ */
+function canonicalizeAbsolute(absolutePath: string, hops = 0): string {
+  try {
+    return realpathSync.native(absolutePath);
+  } catch {
+    // Fall through: some component is missing or is a dangling/looping link.
+  }
+  const tail: string[] = [];
+  let probe = absolutePath;
+  while (!lexists(probe)) {
+    const parent = dirname(probe);
+    if (parent === probe) return absolutePath;
+    tail.unshift(basename(probe));
+    probe = parent;
+  }
+  try {
+    return resolve(realpathSync.native(probe), ...tail);
+  } catch {
+    // probe exists but cannot be resolved: a dangling symlink (or a loop).
+  }
+  try {
+    if (hops < MAX_SYMLINK_HOPS && lstatSync(probe).isSymbolicLink()) {
+      const target = resolve(dirname(probe), readlinkSync(probe));
+      return canonicalizeAbsolute(resolve(target, ...tail), hops + 1);
+    }
+  } catch {
+    // Fall back to the unresolved path below.
+  }
+  return absolutePath;
+}
+
+const UNICODE_SPACES = /[  -   　]/g;
+const NARROW_NO_BREAK_SPACE = " ";
+
+/**
+ * Mirror of pi's `resolveToCwd` (path-utils): the path a built-in file tool
+ * will actually open for a given `path` argument. Must stay in sync with pi,
+ * which also strips a leading `@`, normalizes Unicode spaces, expands `~`, and
+ * accepts `file://` URLs.
+ */
+function piResolveToCwd(filePath: string, baseCwd: string): string {
+  let normalized = filePath.replace(UNICODE_SPACES, " ");
+  if (normalized.startsWith("@")) normalized = normalized.slice(1);
+  if (normalized === "~") normalized = homedir();
+  else if (normalized.startsWith("~/")) normalized = resolve(homedir(), normalized.slice(2));
+  else if (normalized.startsWith("file://")) normalized = fileURLToPath(normalized);
+  return resolve(baseCwd, normalized);
+}
+
+/** Mirror of pi's `resolveReadPath`: falls back to alternate spellings. */
+function piResolveReadPath(filePath: string, baseCwd: string): string {
+  const resolved = piResolveToCwd(filePath, baseCwd);
+  if (existsSync(resolved)) return resolved;
+  const nfd = resolved.normalize("NFD");
+  const variants = [
+    resolved.replace(/ (AM|PM)\./gi, `${NARROW_NO_BREAK_SPACE}$1.`),
+    nfd,
+    resolved.replace(/'/g, "’"),
+    nfd.replace(/'/g, "’"),
+  ];
+  return variants.find((variant) => variant !== resolved && existsSync(variant)) ?? resolved;
+}
+
+/**
+ * Canonical path for a built-in file tool's `path` argument, resolved the same
+ * way pi resolves it. The tool_call hook checks this path and then passes it
+ * back to the tool, so the file that is opened is the file that was checked.
+ */
+export function resolveToolPath(
+  filePath: string,
+  baseCwd: string,
+  options: { readVariants?: boolean } = {},
+): string {
+  const resolved = options.readVariants
+    ? piResolveReadPath(filePath, baseCwd)
+    : piResolveToCwd(filePath, baseCwd);
+  return canonicalizeAbsolute(resolved);
+}
+
+// Resolve a glob pattern to absolute form without expanding it.
+//
+// A glob without a "/" matches at any depth below baseCwd, like .gitignore
+// (`*.pem` becomes `<cwd>/**/*.pem`); other globs are anchored at baseCwd. The
+// static prefix before the first glob segment is returned both as written and
+// with symlinks resolved, since paths are compared in canonical form and
+// `/tmp` and `/var` are symlinks into `/private` on macOS.
+export function resolveGlobPattern(pattern: string, baseCwd: string = process.cwd()): string[] {
+  const absolute = expandPath(pattern.includes("/") ? pattern : `**/${pattern}`, baseCwd);
+  const segments = absolute.split("/");
+  const firstGlob = segments.findIndex((segment) => segment.includes("*"));
+  const prefix = segments.slice(0, firstGlob).join("/") || "/";
+  const canonicalPrefix = canonicalizePath(prefix, baseCwd);
+  const canonical = [canonicalPrefix.replace(/\/$/, ""), ...segments.slice(firstGlob)].join("/");
+  return canonical === absolute ? [absolute] : [absolute, canonical];
+}
+
+const GLOB_REGEX: Record<string, string> = {
+  "**/": "(.*/)?",
+  "**": ".*",
+  "*": "[^/]*",
+  "?": "[^/]",
+};
+
+/** Mirrors the sandbox runtime's globToRegex: `*` stays within a segment, `**` crosses them. */
+function globToRegExp(glob: string): RegExp {
+  const source = glob
+    .replace(/[.^$+{}()|\\]/g, "\\$&")
+    .replace(/\[([^\]]*?)$/g, "\\[$1")
+    .replace(/\*\*\/|\*\*|\*|\?/g, (token) => GLOB_REGEX[token]!);
+  return new RegExp(`^${source}$`);
+}
+
+/** True when `path` is `directory` or inside it. Both must be canonical. */
+function isWithin(path: string, directory: string): boolean {
+  return (
+    path === directory || path.startsWith(directory.endsWith("/") ? directory : `${directory}/`)
+  );
+}
+
+/**
+ * True for patterns that name one place: absolute, `~`, or containing a `.` or
+ * `..` segment (`./*.pem`, `../shared/*`), which gitignore syntax can't express.
+ */
+function isAnchoredPattern(pattern: string): boolean {
+  return /^(?:\/|~(?=$|\/))/.test(pattern) || /(?:^|\/)\.\.?(?:\/|$)/.test(pattern);
+}
+
+/**
+ * Matches a file path against a list of patterns. Anchored patterns are matched
+ * against the canonical path, as directory prefixes or globs. Other relative
  * patterns are matched against the path relative to `baseCwd` using gitignore
  * semantics (via the `ignore` package), so entries like `.env` or `*.pem`
- * behave the way they would in a `.gitignore` file.
+ * behave the way they would in a `.gitignore` file. Relative patterns without
+ * a glob also match as path prefixes under `baseCwd`.
  */
 export function matchesPattern(
   filePath: string,
@@ -167,58 +362,25 @@ export function matchesPattern(
   baseCwd: string = process.cwd(),
 ): boolean {
   const absolutePath = canonicalizePath(filePath, baseCwd);
-  const relativePatterns: string[] = [];
-  const absolutePatterns: string[] = [];
+  const gitignorePatterns: string[] = [];
   for (const pattern of patterns) {
-    // Classify on the pattern itself (after ~ expansion only) — `resolve()`
-    // inside expandPath would make every pattern look absolute, since it
-    // resolves relative patterns against baseCwd.
-    const homeExpanded = pattern.replace(/^~(?=$|\/)/, homedir());
-    if (isAbsolute(homeExpanded)) {
-      absolutePatterns.push(expandPath(pattern, baseCwd));
-    } else {
-      // Relative patterns match two ways: gitignore semantics under baseCwd,
-      // and (for non-globs) as baseCwd-anchored path prefixes, so entries like
-      // "." (the whole working directory) or "Library" keep their directory
-      // meaning — gitignore has no equivalent of ".".
-      if (!pattern.includes("*")) {
-        absolutePatterns.push(canonicalizePath(pattern, baseCwd));
-      }
-      relativePatterns.push(pattern);
+    const anchored = isAnchoredPattern(pattern);
+    if (!anchored) gitignorePatterns.push(pattern);
+    if (!pattern.includes("*")) {
+      if (isWithin(absolutePath, canonicalizePath(pattern, baseCwd))) return true;
+    } else if (
+      anchored &&
+      resolveGlobPattern(pattern, baseCwd).some((glob) => globToRegExp(glob).test(absolutePath))
+    ) {
+      return true;
     }
   }
+  if (gitignorePatterns.length === 0) return false;
 
-  for (const absolutePattern of absolutePatterns) {
-    if (absolutePattern.includes("*")) {
-      // Single pass so no replacement is rewritten by a later one: `**/` is
-      // zero or more directories, `**` crosses segments, `*` stays in one.
-      const escaped = absolutePattern
-        .replace(/[.+^${}()|[\]\\]/g, "\\$&")
-        .replace(/\*\*\/|\*\*|\*/g, (glob) =>
-          glob === "**/" ? "(?:.*/)?" : glob === "**" ? ".*" : "[^/]*",
-        );
-      if (new RegExp(`^${escaped}$`).test(absolutePath)) return true;
-    } else {
-      const separator = absolutePattern.endsWith("/") ? "" : "/";
-      if (
-        absolutePath === absolutePattern ||
-        absolutePath.startsWith(absolutePattern + separator)
-      ) {
-        return true;
-      }
-    }
-  }
-
-  if (relativePatterns.length > 0) {
-    const rel = relative(baseCwd, absolutePath);
-    // rel is "" when the path IS cwd — ignore() throws on empty paths, and
-    // the cwd-anchored prefix branch above already covers that case.
-    if (rel !== "" && !rel.startsWith("..") && !isAbsolute(rel)) {
-      if (ignore().add(relativePatterns).ignores(rel)) return true;
-    }
-  }
-
-  return false;
+  const cwd = canonicalizePath(baseCwd);
+  // ignore() throws on an empty path, which is the cwd itself.
+  if (absolutePath === cwd || !isWithin(absolutePath, cwd)) return false;
+  return ignore().add(gitignorePatterns).ignores(relative(cwd, absolutePath));
 }
 
 // ---------------------------------------------------------------------------
@@ -259,7 +421,13 @@ export function isRootRule(rule: string, baseCwd: string = process.cwd()): boole
 export type BashPathCheck = "strict" | "tools" | "off";
 export const BASH_PATH_CHECK_LEVELS: readonly BashPathCheck[] = ["strict", "tools", "off"];
 
-export type BashCandidateDecision = "allow" | "prompt" | "deny" | "credential" | "root";
+export type BashCandidateDecision =
+  | "allow"
+  | "prompt"
+  | "deny-read"
+  | "deny-write"
+  | "credential"
+  | "root";
 
 /** Device files that are always safe to reference (`2>/dev/null`). */
 const SAFE_DEVICE = /^\/dev\/(?:null|zero|random|urandom|full|stdin|stdout|stderr|tty|fd\/\d+)$/;
@@ -267,7 +435,8 @@ const SAFE_DEVICE = /^\/dev\/(?:null|zero|random|urandom|full|stdin|stdout|stder
 /**
  * Decide how one path referenced by a bash command is handled before it runs.
  *
- * Credential files and `denyWrite` matches hard-block at every confidence.
+ * Credential files, `denyWrite` matches, and reads that `denyRead` carves out
+ * of an allowed area hard-block at every confidence.
  * Writes are otherwise left to the OS sandbox, whose `allowWrite` is already an
  * allow-list. Reads outside the read allow-list prompt, except that `/` is
  * never grantable (blocked when certain, ignored when the word was only
@@ -279,23 +448,29 @@ export function decideBashCandidate(
   options: {
     mode: BashPathCheck;
     readPaths: string[];
+    denyRead?: string[];
     denyWrite: string[];
     credentialDeny: string[];
     cwd: string;
     exists?: (path: string) => boolean;
   },
 ): BashCandidateDecision {
-  const { mode, readPaths, denyWrite, credentialDeny, cwd } = options;
+  const { mode, readPaths, denyRead = [], denyWrite, credentialDeny, cwd } = options;
   const exists = options.exists ?? existsSync;
   if (mode === "off") return "allow";
   const canonical = canonicalizePath(candidate.path, cwd);
-  if (SAFE_DEVICE.test(canonical)) return "allow";
+  // Also test the path as written: /dev/stdout and /dev/fd/N are symlinks to
+  // whatever this process has open.
+  if ([expandPath(candidate.path, cwd), canonical].some((path) => SAFE_DEVICE.test(path))) {
+    return "allow";
+  }
   if (credentialDeny.length > 0 && matchesPattern(canonical, credentialDeny, cwd)) {
     return "credential";
   }
-  if (denyWrite.length > 0 && matchesPattern(canonical, denyWrite, cwd)) return "deny";
+  if (denyWrite.length > 0 && matchesPattern(canonical, denyWrite, cwd)) return "deny-write";
   if (candidate.access === "write") return "allow";
-  if (matchesPattern(canonical, readPaths, cwd)) return "allow";
+  const readPolicy = decideReadPolicy(canonical, readPaths, denyRead, cwd);
+  if (readPolicy !== "prompt") return readPolicy === "deny" ? "deny-read" : "allow";
   const certain = mode === "strict" || candidate.confidence === "high";
   if (isRootPath(canonical, cwd)) return certain ? "root" : "allow";
   if (certain) return "prompt";
