@@ -552,3 +552,24 @@ test("clearSessionAllowances empties the grant lists in place", () => {
   assert.equal(allowances.readPaths, readPaths);
   assert.equal(allowances.writePaths, writePaths);
 });
+
+test("bare denyRead names reach the runtime as globs matching at any depth", () => {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), "pi-sandbox-bare-")));
+  const denyRead = (deny: string[], allow: string[], platform: NodeJS.Platform) =>
+    buildRuntimeConfig(
+      { filesystem: { denyRead: deny, allowRead: allow, allowWrite: [], denyWrite: [] } },
+      undefined,
+      platform,
+      cwd,
+    ).filesystem.denyRead;
+  const at = (...paths: string[]) => paths.map((path) => join(cwd, path));
+
+  assert.deepEqual(denyRead([".env"], ["."], "linux"), at(".env", "**/.env"));
+  assert.deepEqual(denyRead(["secrets/"], ["."], "darwin"), [
+    ...at("secrets", "**/secrets", "**/secrets/**/*"),
+  ]);
+  // Paths, and names that are also allowed, stay as written.
+  assert.deepEqual(denyRead(["config/key", "./key"], ["."], "linux"), at("config/key", "key"));
+  assert.deepEqual(denyRead(["/opt/x", "."], ["."], "linux"), ["/opt/x", cwd]);
+  assert.deepEqual(denyRead([".env"], [".", ".env"], "linux"), at(".env"));
+});

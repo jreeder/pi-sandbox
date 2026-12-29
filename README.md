@@ -54,7 +54,9 @@ pi install git:github.com/jreeder/pi-sandbox
   depth. `.env` matches `./sub/.env`, not just `./.env` (upstream does this only
   for globs such as `*.pem`). Allowing a parent directory does not lift a `denyRead`
   entry such as `.env` or `*.pem`: with `src` in `allowRead`, `src/a.pem` stays
-  blocked until `src/a.pem` itself is allowed. Upstream lets the allowed parent win over a glob. Entries with a `.` or `..` segment
+  blocked until `src/a.pem` itself is allowed. (On macOS the OS sandbox keeps
+  such a file blocked for bash even then.) Upstream lets the allowed parent win
+  over a glob in the file tools. Entries with a `.` or `..` segment
   (`./*.pem`, `../shared/*`) name one place and are resolved against the working
   directory instead. Non-glob relative
   entries also still match as a directory prefix under the working directory,
@@ -89,8 +91,9 @@ pi install git:github.com/jreeder/pi-sandbox
     clearing the indicator.
 
 The pattern-matching differences apply to the read/write/edit tool checks and
-the bash pre-check. The OS sandbox receives the same filesystem patterns as
-upstream, so on Linux glob entries in `allowWrite`/`denyWrite` are still
+the bash pre-check. Bare names in `denyRead` are also passed to the OS sandbox as
+globs (`.env` as `**/.env`), so a script can't read `sub/.env` either. The OS
+sandbox otherwise receives the same filesystem patterns as upstream, so on Linux glob entries in `allowWrite`/`denyWrite` are still
 unenforced at the OS level (see [Configure](#configure)).
 
 ## Notes

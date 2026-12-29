@@ -56,6 +56,28 @@ const canonicalizeFilesystemPatterns = (paths: string[], baseCwd?: string) =>
     }),
   );
 
+/**
+ * The runtime only matches plain paths where they are written, but a bare name
+ * in denyRead (`.env`, `secrets/`) applies at any depth below the cwd. Add the
+ * equivalent globs. A name that is also allowed is left alone: allowRead wins.
+ */
+function withNestedBareNames(
+  denyRead: string[],
+  allowRead: string[],
+  platform: NodeJS.Platform,
+): string[] {
+  return denyRead.flatMap((pattern) => {
+    const name = pattern.replace(/\/$/, "");
+    if (!/^[^!#~/*][^/*]*$/.test(name) || name === "." || name === "..") return [pattern];
+    if (allowRead.includes(pattern)) return [pattern];
+    // Linux expands globs to paths and hides a whole directory. Seatbelt matches
+    // the regex itself, so a directory's contents need their own glob. (The
+    // runtime strips a plain trailing `/**`.)
+    const contents = platform === "darwin" ? [`**/${name}/**/*`] : [];
+    return [pattern, `**/${name}`, ...contents];
+  });
+}
+
 const isPlatformLinuxOrAndroid = (platform: NodeJS.Platform) =>
   platform === "linux" || platform === "android";
 
@@ -125,7 +147,10 @@ export function buildRuntimeConfig(
     } as SandboxRuntimeConfig["network"],
     filesystem: {
       disabled: config.filesystem?.disabled,
-      denyRead: canonicalizeFilesystemPatterns(config.filesystem?.denyRead ?? [], baseCwd),
+      denyRead: canonicalizeFilesystemPatterns(
+        withNestedBareNames(config.filesystem?.denyRead ?? [], effective.readPaths, platform),
+        baseCwd,
+      ),
       allowRead: canonicalizeFilesystemPatterns(
         [...effective.readPaths, ...sandboxRuntimeReadPaths(platform)],
         baseCwd,
